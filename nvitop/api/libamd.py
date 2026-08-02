@@ -617,6 +617,231 @@ class SysfsDriver(_BaseDriver):
         return samples
 
 
+class AmdsmiDriver(_BaseDriver):
+    """AMD backend backed by the ``amdsmi`` ROCm userspace library.
+
+    Uses AMD's official System Management Interface (the successor of ``rocm_smi_lib``) via the
+    ``amdsmi`` Python package. Requires a ROCm userspace stack; selected automatically when ``amdsmi`` is
+    importable, otherwise falls back to :class:`SysfsDriver`.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        import amdsmi  # type: ignore[import-not-found]  # noqa: PLC0415
+        from amdsmi import amdsmi_interface as _iface  # noqa: PLC0415
+
+        self._amdsmi = amdsmi
+        self._iface = _iface
+        self._handles: list[_Any] = []
+
+    def init(self, flags: int | None = None, /) -> None:  # pylint: disable=unused-argument
+        if not self._initialized:
+            self._amdsmi.amdsmi_init()
+        self._initialized = True
+
+    def shutdown(self) -> None:
+        if self._initialized:
+            try:
+                self._amdsmi.amdsmi_shut_down()
+            except Exception:  # noqa: BLE001
+                pass
+        self._initialized = False
+
+    # -- lazy enum access ---------------------------------------------------------
+    @staticmethod
+    def _enum_type(name: str) -> _Any:
+        from amdsmi import amdsmi_interface as _iface  # noqa: PLC0415
+
+        return getattr(_iface, name)
+
+    # -- discovery ---------------------------------------------------------------
+    def _discover(self) -> None:
+        amdsmi = self._amdsmi
+        if not self._initialized:  # allow direct use without an explicit init()/nvmlQuery
+            self.init()
+        self._handles = [
+            dev
+            for dev in amdsmi.amdsmi_get_processor_handles()
+            if amdsmi.amdsmi_get_processor_type(dev)['processor_type']
+            == 'AMDSMI_PROCESSOR_TYPE_AMD_GPU'
+        ]
+
+    def device_count(self) -> int:
+        if not self._handles:
+            self._discover()
+        return len(self._handles)
+
+    def get_handle_by_index(self, index: int) -> c_nvmlDevice_t:
+        if not self._handles:
+            self._discover()
+        try:
+            self._handles[index]
+            return c_nvmlDevice_t(self, index)
+        except IndexError:
+            raise NVMLError_InvalidArgument(f'Invalid device index {index!r}') from None
+
+    def _device(self, handle: c_nvmlDevice_t) -> _Any:
+        try:
+            return self._handles[handle.index]
+        except IndexError:
+            raise NVMLError_InvalidArgument(f'Invalid device index {handle.index!r}') from None
+
+    # -- per-device queries -------------------------------------------------------
+    def driver_version(self) -> str | NaType:
+        # amdsmi's driver_info returns the kernel command line; the cleanest AMD driver version is the
+        # amdgpu kernel module version, consistent with SysfsDriver.
+        ver = _read('/sys/module/amdgpu/version', str)
+        return NA if ver is NA else ver
+
+    def name(self, handle: c_nvmlDevice_t) -> str | NaType:
+        try:
+            return self._amdsmi.amdsmi_get_gpu_asic_info(self._device(handle))['market_name'] or 'AMD GPU'
+        except Exception:  # noqa: BLE001
+            return 'AMD GPU'
+
+    def uuid(self, handle: c_nvmlDevice_t) -> str | NaType:
+        try:
+            uid = self._amdsmi.amdsmi_get_gpu_device_uuid(self._device(handle))
+            return NA if not uid else str(uid)
+        except Exception:  # noqa: BLE001
+            return NA
+
+    def bus_id(self, handle: c_nvmlDevice_t) -> str | NaType:
+        try:
+            bdf = self._amdsmi.amdsmi_get_gpu_device_bdf(self._device(handle))
+            return NA if not bdf else str(bdf).lower()
+        except Exception:  # noqa: BLE001
+            return NA
+
+    def memory_info(self, handle: c_nvmlDevice_t) -> MemoryInfo:
+        dev = self._device(handle)
+        mem_type = self._enum_type('AmdSmiMemoryType').VRAM
+        try:
+            total = self._amdsmi.amdsmi_get_gpu_memory_total(dev, mem_type)
+            used = self._amdsmi.amdsmi_get_gpu_memory_usage(dev, mem_type)
+        except Exception:  # noqa: BLE001
+            return MemoryInfo(NA, NA, NA, NA)
+        if total is not None and total > 0:
+            return MemoryInfo(total=total, free=total - used, used=used, reserved=NA)
+        return MemoryInfo(NA, NA, NA, NA)
+
+    def utilization_rates(self, handle: c_nvmlDevice_t) -> UtilizationRatesProto:
+        proto = UtilizationRatesProto()
+        # ``UtilizationRatesProto`` fields are backed by ``__slots__`` with no defaults; always set
+        # them so that a device whose activity read fails (e.g. an iGPU without SMU metrics) still
+        # yields explicit ``NA`` rather than crashing the upper layer.
+        proto.gpu, proto.memory, proto.encoder, proto.decoder = NA, NA, NA, NA
+        try:
+            act = self._amdsmi.amdsmi_get_gpu_activity(self._device(handle))
+        except Exception:  # noqa: BLE001
+            return proto
+        proto.gpu = act.get('gfx_activity', NA)
+        proto.memory = act.get('umc_activity', NA)
+        proto.encoder = act.get('mm_activity', NA)
+        return proto
+
+    def _clk_mhz(self, handle: c_nvmlDevice_t, clk_type: str) -> int | NaType:
+        try:
+            cf = self._amdsmi.amdsmi_get_clk_freq(self._device(handle), self._enum_type('AmdSmiClkType').SYS if clk_type in ('graphics','sm') else self._enum_type('AmdSmiClkType').MEM)
+            freqs = cf.get('frequency') or []
+            if not freqs:
+                return NA
+            idx = cf.get('current')
+            if not isinstance(idx, int) or not 0 <= idx < len(freqs):
+                idx = 0
+            value = freqs[idx]
+            return NA if not value else int(value) // 1_000_000
+        except Exception:  # noqa: BLE001
+            return NA
+
+    def clock_infos(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, ...]:
+        return (self._clk_mhz(handle, 'graphics'), self._clk_mhz(handle, 'sm'),
+                self._clk_mhz(handle, 'memory'), self._clk_mhz(handle, 'video'))
+
+    def max_clock_infos(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, ...]:
+        def _max(clk_type: str) -> int | NaType:
+            try:
+                ctype = self._enum_type('AmdSmiClkType').SYS if clk_type in ('graphics', 'sm') else self._enum_type('AmdSmiClkType').MEM
+                cf = self._amdsmi.amdsmi_get_clk_freq(self._device(handle), ctype)
+                freqs = cf.get('frequency') or []
+                if not freqs:
+                    return NA
+                return NA if not freqs[-1] else int(freqs[-1]) // 1_000_000
+            except Exception:  # noqa: BLE001
+                return NA
+
+        return (_max('graphics'), _max('sm'), _max('memory'), _max('video'))
+
+    def temperature(self, handle: c_nvmlDevice_t) -> int | NaType:
+        try:
+            return self._amdsmi.amdsmi_get_temp_metric(
+                self._device(handle),
+                self._enum_type('AmdSmiTemperatureType').EDGE,
+                self._enum_type('AmdSmiTemperatureMetric').CURRENT,
+            )
+        except Exception:  # noqa: BLE001
+            return NA
+
+    def power_usage(self, handle: c_nvmlDevice_t) -> int | NaType:
+        # amdsmi reports socket power in watts; nvitop expects milliwatts.
+        try:
+            info = self._amdsmi.amdsmi_get_power_info(self._device(handle))
+            watts = info.get('socket_power')
+            return NA if not watts else int(watts) * 1000
+        except Exception:  # noqa: BLE001
+            return NA
+
+    def power_limit(self, handle: c_nvmlDevice_t) -> int | NaType:
+        # amdsmi reports power caps in microwatts; nvitop expects milliwatts.
+        try:
+            info = self._amdsmi.amdsmi_get_power_cap_info(self._device(handle))
+            caps = info.get('power_cap')
+            return NA if not caps else int(caps) // 1000
+        except Exception:  # noqa: BLE001
+            return NA
+
+    def fan_speed(self, handle: c_nvmlDevice_t) -> int | NaType:
+        # amdsmi reports fan speed as a percentage (0 on fan-stop cards).
+        try:
+            return self._amdsmi.amdsmi_get_gpu_fan_speed(self._device(handle), 0)
+        except Exception:  # noqa: BLE001
+            return NA
+
+    def pcie_throughput(self, handle: c_nvmlDevice_t, direction: int) -> int | NaType:
+        # amdsmi exposes cumulative PCIe byte counters, not a live rate; nvitop needs a rate.
+        return NA
+
+    def processes(self, handle: c_nvmlDevice_t) -> list[ProcessInfo]:
+        # amdsmi returns global process info (per-device VRAM not attributed on all parts).
+        try:
+            procs = self._amdsmi.amdsmi_get_gpu_compute_process_info()
+        except Exception:  # noqa: BLE001
+            return []
+        return [
+            ProcessInfo(p.get('process_id'), p.get('vram_usage'), UINT_MAX, UINT_MAX)
+            for p in procs
+            if p.get('process_id') is not None and p.get('vram_usage') is not None
+        ]
+
+    def process_utilization(self, handle: c_nvmlDevice_t) -> list[UtilSample]:
+        # amdsmi exposes CU occupancy and sdma usage, but not a delta-based uptime sample like NVML.
+        # Return an instantaneous utilization sample with a zero timestamp for parity with the NVML TUI.
+        try:
+            procs = self._amdsmi.amdsmi_get_gpu_compute_process_info()
+        except Exception:  # noqa: BLE001
+            return []
+        now = _time.time_ns() // 1000  # microseconds
+        samples = []
+        for p in procs:
+            pid = p.get('process_id')
+            if pid is None:
+                continue
+            cu = p.get('cu_occupancy') or 0
+            sdma = p.get('sdma_usage') or 0
+            samples.append(UtilSample(pid, cu, sdma, 0, 0, now))
+        return samples
+
+
 # --------------------------------------------------------------------------------------------------
 
 
@@ -627,7 +852,7 @@ def _create_backend() -> _BaseDriver:
         import amdsmi  # type: ignore[import-not-found]  # noqa: PLC0415
     except ImportError:
         return SysfsDriver()
-    return SysfsDriver()
+    return AmdsmiDriver()
 
 
 BACKEND: _BaseDriver = _create_backend()
@@ -828,5 +1053,5 @@ __modself.__class__ = _CustomModule
 __all__ = [
     'NA', 'UINT_MAX', 'ULONGLONG_MAX', 'NVMLError', 'nvmlCheckReturn',
     'nvmlInit', 'nvmlInitWithFlags', 'nvmlShutdown', 'nvmlQuery', 'nvmlQueryFieldValues',
-    'BACKEND', 'c_nvmlDevice_t', 'c_nvmlGpuInstance_t', 'SysfsDriver',
+    'BACKEND', 'c_nvmlDevice_t', 'c_nvmlGpuInstance_t', 'SysfsDriver', 'AmdsmiDriver',
 ]
