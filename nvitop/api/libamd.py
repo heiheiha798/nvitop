@@ -50,12 +50,11 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any as _Any
 from typing import Callable as _Callable
 
-from nvitop.api.utils import NA, UINT_MAX, NaType
+from nvitop.api.utils import NA, UINT_MAX, ULONGLONG_MAX, NaType
 
 
 if _TYPE_CHECKING:
     from typing_extensions import Self as _Self
-    from typing_extensions import TypeAlias as _TypeAlias
 
 
 # Public interface constants (subset of ``libnvml`` used by nvitop upper layers) ---------------------------
@@ -152,17 +151,18 @@ except (ValueError, TypeError):
     pass
 
 
-class c_nvmlDevice_t:  # noqa: N801
+class c_nvmlDevice_t:
     """A handle to a physical AMD GPU device (backend independent)."""
 
     __slots__ = ('_backend', '_index')
 
-    def __init__(self, backend: '_BaseDriver', index: int) -> None:
+    def __init__(self, backend: _BaseDriver, index: int) -> None:
+        """Bind a backend driver to a zero-based device index."""
         self._backend = backend
         self._index = index
 
     @property
-    def backend(self) -> '_BaseDriver':
+    def backend(self) -> _BaseDriver:
         """The backend this handle belongs to."""
         return self._backend
 
@@ -172,13 +172,13 @@ class c_nvmlDevice_t:  # noqa: N801
         return self._index
 
 
-class c_nvmlGpuInstance_t(c_nvmlDevice_t):  # noqa: N801
+class c_nvmlGpuInstance_t(c_nvmlDevice_t):
     """A handle to an AMD GPU instance (not applicable; kept for interface parity)."""
 
 
 # Small result containers mirroring the ``pynvml`` objects used by ``device.py`` --------------------------
 class MemoryInfo:  # pylint: disable=too-few-public-methods
-    __slots__ = ('total', 'free', 'used', 'reserved')
+    __slots__ = ('free', 'reserved', 'total', 'used')
 
     def __init__(self, total: int, free: int, used: int, reserved: int | None = None) -> None:
         self.total = total
@@ -188,7 +188,7 @@ class MemoryInfo:  # pylint: disable=too-few-public-methods
 
 
 class UtilizationRatesProto:  # pylint: disable=too-few-public-methods
-    __slots__ = ('gpu', 'memory', 'encoder', 'decoder')
+    __slots__ = ('decoder', 'encoder', 'gpu', 'memory')
 
 
 class PciInfoProto:  # pylint: disable=too-few-public-methods
@@ -234,10 +234,17 @@ def _as_int(value: _Any) -> int | NaType:
         return NA
 
 
+def _shutil_which(cmd: str) -> str | None:
+    """Return the absolute path to ``cmd`` on PATH, or ``None`` if not found."""
+    import shutil as _shutil
+
+    return _shutil.which(cmd)
+
+
 def _read(path: str, cast: _Callable[[str], _Any] = str) -> _Any:
     """Read a file and return its parsed content, or ``NA`` on any error."""
     try:
-        with open(path, 'r', encoding='utf-8') as f:  # noqa: PTH123
+        with open(path, encoding='utf-8') as f:
             return cast(f.read().strip())
     except (OSError, ValueError):
         return NA
@@ -249,12 +256,47 @@ def _parse_kib(content: str, key: str) -> int | NaType:
     return int(match.group(1)) if match else NA
 
 
+def _amdgpu_driver_version() -> str | NaType:
+    """Best-effort amdgpu kernel module version.
+
+    The amdgpu driver is built into the kernel on most distributions, so neither
+    ``/sys/module/amdgpu/version`` nor ``modinfo -F version amdgpu`` expose a module
+    version. In that case fall back to the running kernel release, which is what
+    ``rocm-smi --showdriverversion`` also reports as the "Driver version".
+    """
+    ver = _read('/sys/module/amdgpu/version', str)
+    if ver is not NA:
+        return ver
+    modinfo = _shutil_which('modinfo')
+    if modinfo is not None:
+        try:
+            import subprocess as _sp
+
+            out = _sp.check_output(  # noqa: S603
+                [modinfo, '-F', 'version', 'amdgpu'],
+                stderr=_sp.DEVNULL,
+                text=True,
+                timeout=2,
+            ).strip()
+            if out:
+                return out
+        except (OSError, ValueError, _sp.SubprocessError):
+            pass
+    try:
+        return _os.uname().release  # kernel release, e.g. 7.0.0-28-generic
+    except OSError:
+        return NA
+
+
 class _BaseDriver:
     """Base class for AMD backends."""
 
     def __init__(self) -> None:
         self._initialized = False
         self._lock = _threading.RLock()
+        # Previous per-(device,pid) DRM engine time counters for computing per-process utilization.
+        self._prev_engine: dict[tuple[int, int], dict[str, int]] = {}
+        self._prev_engine_ts: dict[int, float] = {}
 
     def init(self, flags: int | None = None, /) -> None:  # pylint: disable=unused-argument
         self._initialized = True
@@ -290,13 +332,16 @@ class _BaseDriver:
 
     cudart_version = None
 
-    def memory_info(self, handle: c_nvmlDevice_t) -> MemoryInfo:  # noqa: F811
+    def memory_info(self, handle: c_nvmlDevice_t) -> MemoryInfo:
         raise NotImplementedError
 
     def utilization_rates(self, handle: c_nvmlDevice_t) -> UtilizationRatesProto:
         raise NotImplementedError
 
-    def clock_infos(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, ...]:  # (graphics, sm, memory, video)
+    def clock_infos(
+        self,
+        handle: c_nvmlDevice_t,
+    ) -> tuple[int | NaType, ...]:  # (graphics, sm, memory, video)
         raise NotImplementedError
 
     def max_clock_infos(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, ...]:
@@ -322,17 +367,103 @@ class _BaseDriver:
         pro.busId = self.bus_id(handle)
         return pro
 
-    def processes(self, handle: c_nvmlDevice_t) -> list['ProcessInfo']:
-        raise NotImplementedError
+    def processes(self, handle: c_nvmlDevice_t) -> list[ProcessInfo]:
+        # Per-device process attribution comes from /proc/<pid>/fdinfo, which works for both backends
+        # and is more reliable than amdsmi_get_gpu_compute_process_info (the latter returns a global,
+        # sometimes-empty list and does not attribute VRAM per device on consumer parts).
+        vram_by_pid, _ = self._scan_fdinfo(handle)
+        return [
+            ProcessInfo(pid, vram_bytes, UINT_MAX, UINT_MAX)
+            for pid, vram_bytes in vram_by_pid.items()
+        ]
 
-    def process_utilization(self, handle: c_nvmlDevice_t) -> list['UtilSample']:
-        return []  # per-process utilization is optional
+    def process_utilization(self, handle: c_nvmlDevice_t) -> list[UtilSample]:
+        # Estimate per-process GPU utilization from DRM engine-time counter deltas (fdinfo).
+        _, engine_by_pid = self._scan_fdinfo(handle)
+        now = _time.monotonic()
+        dev_index = handle.index
+
+        samples: list[UtilSample] = []
+        timestamp = (
+            _time.time_ns() // 1000
+        )  # microseconds, matches nvitop's expectation for timeStamp
+        for pid, engines in engine_by_pid.items():
+            key = (dev_index, pid)
+            prev = self._prev_engine.get(key)
+            prev_ts = self._prev_engine_ts.get(dev_index)
+            sm_util = 0
+            if prev is not None and prev_ts is not None:
+                elapsed = now - prev_ts
+                if elapsed > 0:
+                    total_ns = sum(v for v in engines.values())
+                    prev_ns = sum(v for v in prev.values())
+                    sm_util = min(100, round(100.0 * max(0, total_ns - prev_ns) / (elapsed * 1e9)))
+            self._prev_engine[key] = dict(engines)
+            self._prev_engine_ts[dev_index] = now
+            samples.append(UtilSample(pid, sm_util, 0, 0, 0, timestamp))
+        return samples
+
+    def _scan_fdinfo(
+        self,
+        handle: c_nvmlDevice_t,
+    ) -> tuple[dict[int, int], dict[int, dict[str, int]]]:
+        """Scan ``/proc/<pid>/fdinfo`` for the DRM memory/engine counters of this device.
+
+        Returns ``(vram_by_pid, engine_by_pid)`` where ``vram_by_pid`` holds the aggregated VRAM
+        (in bytes) and ``engine_by_pid`` maps each pid to its ``{engine: ns}`` counters. Shared by
+        both backends since both expose a PCI BDF via :meth:`bus_id` that matches the ``drm-pdev``
+        line written by the amdgpu driver.
+        """
+        target_pdev = self.bus_id(handle)
+        if target_pdev is NA:
+            return {}, {}
+        target_pdev = str(target_pdev).lower()
+
+        vram_by_pid: dict[int, int] = {}
+        engine_by_pid: dict[int, dict[str, int]] = {}
+        for fdinfo in _glob.glob('/proc/[0-9]*/fdinfo/*'):
+            try:
+                with open(fdinfo, encoding='utf-8') as f:
+                    content = f.read()
+            except OSError:
+                continue
+            if 'drm-driver:\tamdgpu' not in content:
+                continue
+            # Match the device by its PCI BDF via the ``drm-pdev`` line (exact) rather than a loose
+            # substring search, so processes on a different GPU are not mis-attributed.
+            pdev_match = _re.search(r'^drm-pdev:\s*([0-9A-Fa-f:.]+)', content, _re.MULTILINE)
+            if pdev_match is None or pdev_match.group(1).lower() != target_pdev:
+                continue
+
+            pid = int(_re.split(r'[/]', fdinfo)[2])
+            # Prefer the legacy ``drm-memory-vram`` counter when present; otherwise fall back to the
+            # ``drm-total-vram`` counter exposed by newer kernels (>= 6.x).
+            vram_kib = _parse_kib(content, 'drm-memory-vram')
+            if vram_kib is NA:
+                vram_kib = _parse_kib(content, 'drm-total-vram')
+            if vram_kib is not NA:
+                vram_by_pid[pid] = vram_by_pid.get(pid, 0) + vram_kib * 1024
+            for engine in _re.findall(
+                r'^drm-engine-([a-z0-9_]+):\s*(\d+)\s*ns',
+                content,
+                _re.MULTILINE,
+            ):
+                ekey, nsv = engine
+                engine_by_pid.setdefault(pid, {})[ekey] = int(nsv)
+        return vram_by_pid, engine_by_pid
+
+    def serial(self, handle: c_nvmlDevice_t) -> str | NaType:
+        return NA
+
+    def video_utilization(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, int | NaType]:
+        """Encoder/decoder utilization sample ``(util, timestamp)`` or ``(NA, NA)``."""
+        return NA, NA
 
 
 class ProcessInfo:  # pylint: disable=too-few-public-methods
     """Minimal GPU process record (pid + used VRAM), mirroring the pynvml process struct."""
 
-    __slots__ = ('pid', 'usedGpuMemory', 'gpuInstanceId', 'computeInstanceId')
+    __slots__ = ('computeInstanceId', 'gpuInstanceId', 'pid', 'usedGpuMemory')
 
     def __init__(
         self,
@@ -350,7 +481,7 @@ class ProcessInfo:  # pylint: disable=too-few-public-methods
 class UtilSample:  # pylint: disable=too-few-public-methods
     """A per-process GPU utilization sample, mirroring the pynvml process-utilization struct."""
 
-    __slots__ = ('pid', 'smUtil', 'memUtil', 'encUtil', 'decUtil', 'timeStamp')
+    __slots__ = ('decUtil', 'encUtil', 'memUtil', 'pid', 'smUtil', 'timeStamp')
 
     def __init__(
         self,
@@ -405,11 +536,9 @@ class SysfsDriver(_BaseDriver):
     """AMD backend backed by the ``amdgpu`` kernel driver ``sysfs`` interface."""
 
     def __init__(self) -> None:
+        """Initialize with an empty device list (populated lazily by :meth:`_discover`)."""
         super().__init__()
         self._devices: list[str] = []  # absolute device paths, e.g. /sys/class/drm/card1/device
-        # Previous per-(device,pid) DRM engine time counters for computing per-process utilization.
-        self._prev_engine: dict[tuple[int, int], dict[str, int]] = {}
-        self._prev_engine_ts: dict[int, float] = {}
 
     def _discover(self) -> None:
         self._devices = []
@@ -420,8 +549,11 @@ class SysfsDriver(_BaseDriver):
 
     @staticmethod
     def _iter_device_paths() -> list[str]:
-        roots = [_os.path.realpath(p) for p in _glob.glob('/sys/class/drm/card[0-9]*/device')
-                if _os.path.isdir(p)]
+        roots = [
+            _os.path.realpath(p)
+            for p in _glob.glob('/sys/class/drm/card[0-9]*/device')
+            if _os.path.isdir(p)
+        ]
         # Each /sys/class/drm/cardN/device resolves to a PCI device dir (0000:bb:dd.f). Keep unique
         # PCI devices to avoid duplicate entries from multiple DRM cards bound to the same GPU.
         seen: set[str] = set()
@@ -440,11 +572,13 @@ class SysfsDriver(_BaseDriver):
 
     # -- discovery ---------------------------------------------------------------
     def device_count(self) -> int:
+        """Return the number of amdgpu devices that expose a ``gpu_busy_percent`` metric."""
         if not self._devices:
             self._discover()
         return len(self._devices)
 
     def get_handle_by_index(self, index: int) -> c_nvmlDevice_t:
+        """Resolve a zero-based device index to an :class:`c_nvmlDevice_t` handle."""
         self._discover()
         try:
             self._devices[index]
@@ -457,10 +591,11 @@ class SysfsDriver(_BaseDriver):
 
     # -- per-device queries ---------------------------------------------------------
     def driver_version(self) -> str | NaType:
-        ver = _read('/sys/module/amdgpu/version', str)
-        return NA if ver is NA else ver
+        """Return the amdgpu kernel module version (or kernel release as a fallback)."""
+        return _amdgpu_driver_version()
 
     def name(self, handle: c_nvmlDevice_t) -> str | NaType:
+        """Derive the product name from the PCI device ID (amdgpu exposes no name file)."""
         # amdgpu does not publish a product-name file; derive it from the PCI device ID.
         device_id = self._read(handle, 'device', lambda s: int(s, 16))
         if isinstance(device_id, int):
@@ -468,10 +603,12 @@ class SysfsDriver(_BaseDriver):
         return 'AMD GPU'
 
     def uuid(self, handle: c_nvmlDevice_t) -> str | NaType:
+        """Return the GPU unique ID from ``unique_id`` sysfs, prefixed with ``GPU-``."""
         uuid = self._read(handle, 'unique_id', str)
         return NA if uuid is NA else f'GPU-{uuid}'
 
     def bus_id(self, handle: c_nvmlDevice_t) -> str | NaType:
+        """Return the PCI BDF (``domain:bus:device.function``) from the resolved device path."""
         device_path = self._device_path(handle)
         real = _os.path.realpath(device_path)
         base = _os.path.basename(real)
@@ -480,15 +617,16 @@ class SysfsDriver(_BaseDriver):
         return NA
 
     def memory_info(self, handle: c_nvmlDevice_t) -> MemoryInfo:
+        """Return VRAM totals/usage in bytes from ``mem_info_vram_*`` (NA for shared-memory iGPUs)."""
         total = _as_int(self._read(handle, 'mem_info_vram_total', int))
         used = _as_int(self._read(handle, 'mem_info_vram_used', int))
-        total_gtt = _as_int(self._read(handle, 'mem_info_gtt_total', int))
         if total is NA or total > 0:
             return MemoryInfo(total=total, free=total - used, used=used, reserved=NA)
-        # Integrated GPUs often share host memory (total == 0): fall back to system RAM.
+        # Integrated GPUs often share host memory (total == 0): no dedicated VRAM to report.
         return MemoryInfo(total=NA, free=NA, used=NA, reserved=NA)
 
     def utilization_rates(self, handle: c_nvmlDevice_t) -> UtilizationRatesProto:
+        """Return GPU/memory/encoder busy percentages from the ``*_busy_percent`` sysfs files."""
         proto = UtilizationRatesProto()
         proto.gpu = _as_int(self._read(handle, 'gpu_busy_percent', int))
         proto.memory = _as_int(self._read(handle, 'mem_busy_percent', int))
@@ -502,6 +640,7 @@ class SysfsDriver(_BaseDriver):
         return hwmons[0] if hwmons else None
 
     def clock_infos(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, ...]:
+        """Return ``(graphics, sm, memory, video)`` clocks in MHz (hwmon reports Hz)."""
         hwmon = self._find_hwmon(handle)
         if hwmon is None:
             return (NA, NA, NA, NA)
@@ -513,10 +652,12 @@ class SysfsDriver(_BaseDriver):
         return (sclk, sclk, mclk, NA)
 
     def max_clock_infos(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, ...]:
+        """Return max clocks (overdrive clock is gated behind root; reuse current clocks as a bound)."""
         # amdgpu exposes the max overdrive clock only when eligible (root); reuse current as an upper bound.
         return self.clock_infos(handle)
 
     def temperature(self, handle: c_nvmlDevice_t) -> int | NaType:
+        """Return the GPU edge temperature in degrees Celsius (hwmon reports millidegrees)."""
         hwmon = self._find_hwmon(handle)
         if hwmon is None:
             return NA
@@ -525,6 +666,7 @@ class SysfsDriver(_BaseDriver):
         return NA if temp is NA else temp // 1000
 
     def power_usage(self, handle: c_nvmlDevice_t) -> int | NaType:
+        """Return the current socket power in milliwatts (hwmon reports microwatts)."""
         hwmon = self._find_hwmon(handle)
         if hwmon is None:
             return NA
@@ -533,6 +675,7 @@ class SysfsDriver(_BaseDriver):
         return NA if uw is NA else uw // 1000
 
     def power_limit(self, handle: c_nvmlDevice_t) -> int | NaType:
+        """Return the configured power cap in milliwatts (hwmon reports microwatts)."""
         hwmon = self._find_hwmon(handle)
         if hwmon is None:
             return NA
@@ -540,6 +683,7 @@ class SysfsDriver(_BaseDriver):
         return NA if uw is NA else uw // 1000
 
     def fan_speed(self, handle: c_nvmlDevice_t) -> int | NaType:
+        """Return fan speed in percent, derived from ``fan1_input`` RPM over ``fan1_max``."""
         # amdgpu consumer parts expose fan1_input (RPM) and fan1_max; report percent like NVML.
         hwmon = self._find_hwmon(handle)
         if hwmon is None:
@@ -551,70 +695,19 @@ class SysfsDriver(_BaseDriver):
         return round(100.0 * rpm / max_rpm)
 
     def pcie_throughput(self, handle: c_nvmlDevice_t, direction: int) -> int | NaType:
+        """Return :const:`NA` (amdgpu sysfs exposes no live PCIe byte counter)."""
         # amdgpu sysfs does not expose a live PCIe byte counter. Approximate with link speed (not bytes).
         return NA
 
-    def _scan_fdinfo(self, handle: c_nvmlDevice_t) -> tuple[dict[int, int], dict[int, dict[str, int]]]:
-        """Scan /proc/<pid>/fdinfo for DRM memory/engine counters of this device.
+    def serial(self, handle: c_nvmlDevice_t) -> str | NaType:
+        """Return :const:`NA` (amdgpu sysfs exposes no distinct hardware serial number)."""
+        # amdgpu sysfs does not expose a distinct hardware serial number.
+        return NA
 
-        Returns ``(vram_by_pid, engine_by_pid)`` where ``vram_by_pid`` holds the aggregated VRAM
-        (in bytes) and ``engine_by_pid`` maps each pid to its ``{engine: ns}`` counters.
-        """
-        target_pdev = self.bus_id(handle)
-        if target_pdev is NA:
-            return {}, {}
-        target_pdev = str(target_pdev)
-
-        vram_by_pid: dict[int, int] = {}
-        engine_by_pid: dict[int, dict[str, int]] = {}
-        for fdinfo in _glob.glob('/proc/[0-9]*/fdinfo/*'):
-            try:
-                with open(fdinfo, 'r', encoding='utf-8') as f:  # noqa: PTH123
-                    content = f.read()
-            except OSError:
-                continue
-            if target_pdev not in content or 'drm-driver:\tamdgpu' not in content:
-                continue
-
-            pid = int(_re.split(r'[/]', fdinfo)[2])
-            vram_kib = _parse_kib(content, 'drm-memory-vram')
-            if vram_kib is not NA:
-                vram_by_pid[pid] = vram_by_pid.get(pid, 0) + vram_kib * 1024
-            for engine in _re.findall(r'^drm-engine-([a-z0-9_]+):\s*(\d+)\s*ns', content, _re.MULTILINE):
-                ekey, nsv = engine
-                engine_by_pid.setdefault(pid, {})[ekey] = int(nsv)
-        return vram_by_pid, engine_by_pid
-
-    def processes(self, handle: c_nvmlDevice_t) -> list[ProcessInfo]:
-        vram_by_pid, _ = self._scan_fdinfo(handle)
-        return [
-            ProcessInfo(pid, vram_bytes, UINT_MAX, UINT_MAX)
-            for pid, vram_bytes in vram_by_pid.items()
-        ]
-
-    def process_utilization(self, handle: c_nvmlDevice_t) -> list[UtilSample]:
-        # Estimate per-process GPU utilization from DRM engine-time counter deltas (fdinfo).
-        _, engine_by_pid = self._scan_fdinfo(handle)
-        now = _time.monotonic()
-        dev_index = handle.index
-
-        samples: list[UtilSample] = []
-        timestamp = _time.time_ns() // 1000  # microseconds, matches nvitop's expectation for timeStamp
-        for pid, engines in engine_by_pid.items():
-            key = (dev_index, pid)
-            prev = self._prev_engine.get(key)
-            prev_ts = self._prev_engine_ts.get(dev_index)
-            sm_util = 0
-            if prev is not None and prev_ts is not None:
-                elapsed = now - prev_ts
-                if elapsed > 0:
-                    total_ns = sum(v for v in engines.values())
-                    prev_ns = sum(v for v in prev.values())
-                    sm_util = min(100, round(100.0 * max(0, total_ns - prev_ns) / (elapsed * 1e9)))
-            self._prev_engine[key] = dict(engines)
-            self._prev_engine_ts[dev_index] = now
-            samples.append(UtilSample(pid, sm_util, 0, 0, 0, timestamp))
-        return samples
+    def video_utilization(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, int | NaType]:
+        """Return the VCN encode/decode busy percent and a microsecond timestamp."""
+        vcn = _as_int(self._read(handle, 'vcn_busy_percent', int))
+        return (vcn, _time.time_ns() // 1000) if vcn is not NA else (NA, 0)
 
 
 class AmdsmiDriver(_BaseDriver):
@@ -626,31 +719,34 @@ class AmdsmiDriver(_BaseDriver):
     """
 
     def __init__(self) -> None:
+        """Initialize and import the ``amdsmi`` package (raises :class:`ImportError` if absent)."""
         super().__init__()
-        import amdsmi  # type: ignore[import-not-found]  # noqa: PLC0415
-        from amdsmi import amdsmi_interface as _iface  # noqa: PLC0415
+        import amdsmi  # type: ignore[import-not-found]
+        from amdsmi import amdsmi_interface as _iface
 
         self._amdsmi = amdsmi
         self._iface = _iface
         self._handles: list[_Any] = []
 
     def init(self, flags: int | None = None, /) -> None:  # pylint: disable=unused-argument
+        """Initialize the amdsmi library context (idempotent)."""
         if not self._initialized:
             self._amdsmi.amdsmi_init()
         self._initialized = True
 
     def shutdown(self) -> None:
+        """Tear down the amdsmi library context (swallows shutdown errors)."""
         if self._initialized:
             try:
                 self._amdsmi.amdsmi_shut_down()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:
+                LOGGER.debug('amdsmi_shut_down() raised during shutdown', exc_info=True)
         self._initialized = False
 
     # -- lazy enum access ---------------------------------------------------------
     @staticmethod
     def _enum_type(name: str) -> _Any:
-        from amdsmi import amdsmi_interface as _iface  # noqa: PLC0415
+        from amdsmi import amdsmi_interface as _iface
 
         return getattr(_iface, name)
 
@@ -667,11 +763,13 @@ class AmdsmiDriver(_BaseDriver):
         ]
 
     def device_count(self) -> int:
+        """Return the number of AMD GPU processor handles reported by amdsmi."""
         if not self._handles:
             self._discover()
         return len(self._handles)
 
     def get_handle_by_index(self, index: int) -> c_nvmlDevice_t:
+        """Resolve a zero-based device index to an :class:`c_nvmlDevice_t` handle."""
         if not self._handles:
             self._discover()
         try:
@@ -688,18 +786,23 @@ class AmdsmiDriver(_BaseDriver):
 
     # -- per-device queries -------------------------------------------------------
     def driver_version(self) -> str | NaType:
+        """Return the amdgpu kernel module version (amdsmi reports the kernel cmdline instead)."""
         # amdsmi's driver_info returns the kernel command line; the cleanest AMD driver version is the
         # amdgpu kernel module version, consistent with SysfsDriver.
-        ver = _read('/sys/module/amdgpu/version', str)
-        return NA if ver is NA else ver
+        return _amdgpu_driver_version()
 
     def name(self, handle: c_nvmlDevice_t) -> str | NaType:
+        """Return the ASIC ``market_name`` from amdsmi, or ``'AMD GPU'`` if unavailable."""
         try:
-            return self._amdsmi.amdsmi_get_gpu_asic_info(self._device(handle))['market_name'] or 'AMD GPU'
+            return (
+                self._amdsmi.amdsmi_get_gpu_asic_info(self._device(handle))['market_name']
+                or 'AMD GPU'
+            )
         except Exception:  # noqa: BLE001
             return 'AMD GPU'
 
     def uuid(self, handle: c_nvmlDevice_t) -> str | NaType:
+        """Return the amdsmi device UUID, or :const:`NA` if unavailable."""
         try:
             uid = self._amdsmi.amdsmi_get_gpu_device_uuid(self._device(handle))
             return NA if not uid else str(uid)
@@ -707,6 +810,7 @@ class AmdsmiDriver(_BaseDriver):
             return NA
 
     def bus_id(self, handle: c_nvmlDevice_t) -> str | NaType:
+        """Return the PCI BDF from amdsmi in lower case, or :const:`NA` if unavailable."""
         try:
             bdf = self._amdsmi.amdsmi_get_gpu_device_bdf(self._device(handle))
             return NA if not bdf else str(bdf).lower()
@@ -714,6 +818,7 @@ class AmdsmiDriver(_BaseDriver):
             return NA
 
     def memory_info(self, handle: c_nvmlDevice_t) -> MemoryInfo:
+        """Return VRAM totals/usage in bytes from amdsmi (NA for shared-memory iGPUs)."""
         dev = self._device(handle)
         mem_type = self._enum_type('AmdSmiMemoryType').VRAM
         try:
@@ -726,6 +831,7 @@ class AmdsmiDriver(_BaseDriver):
         return MemoryInfo(NA, NA, NA, NA)
 
     def utilization_rates(self, handle: c_nvmlDevice_t) -> UtilizationRatesProto:
+        """Return gfx/umc/mm activity percentages from amdsmi (NA for devices lacking SMU metrics)."""
         proto = UtilizationRatesProto()
         # ``UtilizationRatesProto`` fields are backed by ``__slots__`` with no defaults; always set
         # them so that a device whose activity read fails (e.g. an iGPU without SMU metrics) still
@@ -742,7 +848,12 @@ class AmdsmiDriver(_BaseDriver):
 
     def _clk_mhz(self, handle: c_nvmlDevice_t, clk_type: str) -> int | NaType:
         try:
-            cf = self._amdsmi.amdsmi_get_clk_freq(self._device(handle), self._enum_type('AmdSmiClkType').SYS if clk_type in ('graphics','sm') else self._enum_type('AmdSmiClkType').MEM)
+            cf = self._amdsmi.amdsmi_get_clk_freq(
+                self._device(handle),
+                self._enum_type('AmdSmiClkType').SYS
+                if clk_type in ('graphics', 'sm')
+                else self._enum_type('AmdSmiClkType').MEM,
+            )
             freqs = cf.get('frequency') or []
             if not freqs:
                 return NA
@@ -755,13 +866,24 @@ class AmdsmiDriver(_BaseDriver):
             return NA
 
     def clock_infos(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, ...]:
-        return (self._clk_mhz(handle, 'graphics'), self._clk_mhz(handle, 'sm'),
-                self._clk_mhz(handle, 'memory'), self._clk_mhz(handle, 'video'))
+        """Return ``(graphics, sm, memory, video)`` current clocks in MHz from amdsmi."""
+        return (
+            self._clk_mhz(handle, 'graphics'),
+            self._clk_mhz(handle, 'sm'),
+            self._clk_mhz(handle, 'memory'),
+            self._clk_mhz(handle, 'video'),
+        )
 
     def max_clock_infos(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, ...]:
+        """Return ``(graphics, sm, memory, video)`` max clocks in MHz (highest reported frequency)."""
+
         def _max(clk_type: str) -> int | NaType:
             try:
-                ctype = self._enum_type('AmdSmiClkType').SYS if clk_type in ('graphics', 'sm') else self._enum_type('AmdSmiClkType').MEM
+                ctype = (
+                    self._enum_type('AmdSmiClkType').SYS
+                    if clk_type in ('graphics', 'sm')
+                    else self._enum_type('AmdSmiClkType').MEM
+                )
                 cf = self._amdsmi.amdsmi_get_clk_freq(self._device(handle), ctype)
                 freqs = cf.get('frequency') or []
                 if not freqs:
@@ -773,6 +895,7 @@ class AmdsmiDriver(_BaseDriver):
         return (_max('graphics'), _max('sm'), _max('memory'), _max('video'))
 
     def temperature(self, handle: c_nvmlDevice_t) -> int | NaType:
+        """Return the GPU edge temperature in degrees Celsius from amdsmi."""
         try:
             return self._amdsmi.amdsmi_get_temp_metric(
                 self._device(handle),
@@ -783,6 +906,7 @@ class AmdsmiDriver(_BaseDriver):
             return NA
 
     def power_usage(self, handle: c_nvmlDevice_t) -> int | NaType:
+        """Return the current socket power in milliwatts (amdsmi reports watts)."""
         # amdsmi reports socket power in watts; nvitop expects milliwatts.
         try:
             info = self._amdsmi.amdsmi_get_power_info(self._device(handle))
@@ -792,6 +916,7 @@ class AmdsmiDriver(_BaseDriver):
             return NA
 
     def power_limit(self, handle: c_nvmlDevice_t) -> int | NaType:
+        """Return the configured power cap in milliwatts (amdsmi reports microwatts)."""
         # amdsmi reports power caps in microwatts; nvitop expects milliwatts.
         try:
             info = self._amdsmi.amdsmi_get_power_cap_info(self._device(handle))
@@ -801,6 +926,7 @@ class AmdsmiDriver(_BaseDriver):
             return NA
 
     def fan_speed(self, handle: c_nvmlDevice_t) -> int | NaType:
+        """Return fan speed in percent from amdsmi (already a percentage; 0 on fan-stop cards)."""
         # amdsmi reports fan speed as a percentage (0 on fan-stop cards).
         try:
             return self._amdsmi.amdsmi_get_gpu_fan_speed(self._device(handle), 0)
@@ -808,38 +934,30 @@ class AmdsmiDriver(_BaseDriver):
             return NA
 
     def pcie_throughput(self, handle: c_nvmlDevice_t, direction: int) -> int | NaType:
+        """Return :const:`NA` (amdsmi exposes cumulative byte counters, not a live rate)."""
         # amdsmi exposes cumulative PCIe byte counters, not a live rate; nvitop needs a rate.
         return NA
 
-    def processes(self, handle: c_nvmlDevice_t) -> list[ProcessInfo]:
-        # amdsmi returns global process info (per-device VRAM not attributed on all parts).
-        try:
-            procs = self._amdsmi.amdsmi_get_gpu_compute_process_info()
-        except Exception:  # noqa: BLE001
-            return []
-        return [
-            ProcessInfo(p.get('process_id'), p.get('vram_usage'), UINT_MAX, UINT_MAX)
-            for p in procs
-            if p.get('process_id') is not None and p.get('vram_usage') is not None
-        ]
+    # ``processes`` / ``process_utilization`` are inherited from ``_BaseDriver``: per-device process
+    # attribution via /proc/<pid>/fdinfo is more reliable than ``amdsmi_get_gpu_compute_process_info``,
+    # which returns a global, frequently-empty list and does not attribute VRAM per device on consumer
+    # parts. amdsmi's ``cu_occupancy`` cannot be used either, as it lacks per-device filtering.
 
-    def process_utilization(self, handle: c_nvmlDevice_t) -> list[UtilSample]:
-        # amdsmi exposes CU occupancy and sdma usage, but not a delta-based uptime sample like NVML.
-        # Return an instantaneous utilization sample with a zero timestamp for parity with the NVML TUI.
+    def serial(self, handle: c_nvmlDevice_t) -> str | NaType:
+        """Return the ASIC serial from amdsmi, or :const:`NA` if unavailable."""
         try:
-            procs = self._amdsmi.amdsmi_get_gpu_compute_process_info()
+            return self._amdsmi.amdsmi_get_gpu_asic_info(self._device(handle))['asic_serial']
         except Exception:  # noqa: BLE001
-            return []
-        now = _time.time_ns() // 1000  # microseconds
-        samples = []
-        for p in procs:
-            pid = p.get('process_id')
-            if pid is None:
-                continue
-            cu = p.get('cu_occupancy') or 0
-            sdma = p.get('sdma_usage') or 0
-            samples.append(UtilSample(pid, cu, sdma, 0, 0, now))
-        return samples
+            return NA
+
+    def video_utilization(self, handle: c_nvmlDevice_t) -> tuple[int | NaType, int | NaType]:
+        """Return the multimedia (mm) activity percent and a microsecond timestamp."""
+        try:
+            act = self._amdsmi.amdsmi_get_gpu_activity(self._device(handle))
+            mm = act.get('mm_activity', NA)
+        except Exception:  # noqa: BLE001
+            mm = NA
+        return (mm, _time.time_ns() // 1000) if mm is not NA else (NA, 0)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -847,12 +965,16 @@ class AmdsmiDriver(_BaseDriver):
 
 def _create_backend() -> _BaseDriver:
     """Select and instantiate an AMD backend."""
-    try:
-        # amdsmi is preferred when a ROCm userspace is present.
-        import amdsmi  # type: ignore[import-not-found]  # noqa: PLC0415
-    except ImportError:
-        return SysfsDriver()
-    return AmdsmiDriver()
+    import importlib.util as _ilu
+
+    # amdsmi is preferred when a ROCm userspace is present; probe its availability without importing
+    # it (the heavy import + native lib load happens lazily inside AmdsmiDriver.__init__).
+    if _ilu.find_spec('amdsmi') is not None:
+        try:
+            return AmdsmiDriver()
+        except ImportError:  # amdsmi metadata present but import failed (broken install)
+            pass
+    return SysfsDriver()
 
 
 BACKEND: _BaseDriver = _create_backend()
@@ -876,13 +998,17 @@ def _nvml_to_amd_query(func: _Any, handle: c_nvmlDevice_t | None, *args: _Any) -
         name = match.group('name')
         match = VERSIONED_PATTERN.match(name)
 
-    if name in {'nvmlSystemGetDriverVersion'}:
+    if name == 'nvmlSystemGetDriverVersion':
         return BACKEND.driver_version()
-    if name in {'nvmlSystemGetCudaDriverVersion'}:
+    if name == 'nvmlSystemGetCudaDriverVersion':
         return BACKEND.cuda_driver_version()
-    if name in {'nvmlDeviceGetCount'}:
+    if name == 'nvmlDeviceGetCount':
         return BACKEND.device_count()
-    if name in {'nvmlDeviceGetHandleByIndex', 'nvmlDeviceGetHandleByPciBusId', 'nvmlDeviceGetHandleByUUID'}:
+    if name in {
+        'nvmlDeviceGetHandleByIndex',
+        'nvmlDeviceGetHandleByPciBusId',
+        'nvmlDeviceGetHandleByUUID',
+    }:
         if name == 'nvmlDeviceGetHandleByIndex':
             index: _Any = args[0] if args else handle
             if isinstance(index, int):
@@ -899,36 +1025,53 @@ def _nvml_to_amd_query(func: _Any, handle: c_nvmlDevice_t | None, *args: _Any) -
     if handle is None:
         raise NVMLError_Uninitialized
 
-    if name in {'nvmlDeviceGetName'}:
+    if name == 'nvmlDeviceGetName':
         return BACKEND.name(handle)
-    if name in {'nvmlDeviceGetUUID'}:
+    if name == 'nvmlDeviceGetUUID':
         return BACKEND.uuid(handle)
-    if name in {'nvmlDeviceGetPciInfo'}:
+    if name == 'nvmlDeviceGetPciInfo':
         return BACKEND.pci_info(handle)
-    if name in {'nvmlDeviceGetMemoryInfo'}:
+    if name == 'nvmlDeviceGetMemoryInfo':
         return BACKEND.memory_info(handle)
-    if name in {'nvmlDeviceGetUtilizationRates'}:
+    if name == 'nvmlDeviceGetIndex':
+        return handle.index
+    if name == 'nvmlDeviceGetSerial':
+        return BACKEND.serial(handle)
+    if name == 'nvmlDeviceGetUtilizationRates':
         return BACKEND.utilization_rates(handle)
-    if name in {'nvmlDeviceGetClockInfo'}:
+    if name == 'nvmlDeviceGetEncoderUtilization':
+        # both drivers map multimedia activity to the encoder; decoder has no counterpart on AMD.
+        return list(BACKEND.video_utilization(handle))
+    if name == 'nvmlDeviceGetDecoderUtilization':
+        return NA
+    if name == 'nvmlDeviceGetClockInfo':
         # args carry the clock type (NVML_CLOCK_GRAPHICS / SM / MEM / VIDEO)
         clock_type = args[0]
         infos = BACKEND.clock_infos(handle)
-        return {NVML_CLOCK_GRAPHICS: infos[0], NVML_CLOCK_SM: infos[1],
-                NVML_CLOCK_MEM: infos[2], NVML_CLOCK_VIDEO: infos[3]}.get(clock_type, NA)
-    if name in {'nvmlDeviceGetMaxClockInfo'}:
+        return {
+            NVML_CLOCK_GRAPHICS: infos[0],
+            NVML_CLOCK_SM: infos[1],
+            NVML_CLOCK_MEM: infos[2],
+            NVML_CLOCK_VIDEO: infos[3],
+        }.get(clock_type, NA)
+    if name == 'nvmlDeviceGetMaxClockInfo':
         clock_type = args[0]
         infos = BACKEND.max_clock_infos(handle)
-        return {NVML_CLOCK_GRAPHICS: infos[0], NVML_CLOCK_SM: infos[1],
-                NVML_CLOCK_MEM: infos[2], NVML_CLOCK_VIDEO: infos[3]}.get(clock_type, NA)
-    if name in {'nvmlDeviceGetTemperature'}:
+        return {
+            NVML_CLOCK_GRAPHICS: infos[0],
+            NVML_CLOCK_SM: infos[1],
+            NVML_CLOCK_MEM: infos[2],
+            NVML_CLOCK_VIDEO: infos[3],
+        }.get(clock_type, NA)
+    if name == 'nvmlDeviceGetTemperature':
         return BACKEND.temperature(handle)
-    if name in {'nvmlDeviceGetFanSpeed'}:
+    if name == 'nvmlDeviceGetFanSpeed':
         return BACKEND.fan_speed(handle)
-    if name in {'nvmlDeviceGetPowerUsage'}:
+    if name == 'nvmlDeviceGetPowerUsage':
         return BACKEND.power_usage(handle)
-    if name in {'nvmlDeviceGetPowerManagementLimit'}:
+    if name == 'nvmlDeviceGetPowerManagementLimit':
         return BACKEND.power_limit(handle)
-    if name in {'nvmlDeviceGetPcieThroughput'}:
+    if name == 'nvmlDeviceGetPcieThroughput':
         direction = args[0] if args else NVML_PCIE_UTIL_TX_BYTES
         return BACKEND.pcie_throughput(handle, direction)
     if name in {
@@ -937,18 +1080,35 @@ def _nvml_to_amd_query(func: _Any, handle: c_nvmlDevice_t | None, *args: _Any) -
         'nvmlDeviceGetMPSComputeRunningProcesses',
     }:
         return BACKEND.processes(handle)
-    if name in {'nvmlDeviceGetProcessUtilization'}:
+    if name == 'nvmlDeviceGetProcessUtilization':
         return BACKEND.process_utilization(handle)
-    if name in {'nvmlDeviceGetBar1MemoryInfo'}:
-        return MemoryInfo(NA, NA, NA, NA)
+    if name == 'nvmlDeviceGetBAR1MemoryInfo':
+        # amdgpu does not expose a distinct BAR1/PCIe aperture. Return NA so the caller's
+        # ``nvmlCheckReturn`` guard short-circuits and it falls back to ``MemoryInfo(NA, NA, NA)``;
+        # returning a MemoryInfo here would crash on its ``.bar1Total`` attribute access.
+        return NA
+    if name == 'nvmlDeviceGetMigMode':
+        # pynvml returns (mode, slice_partition_mode); AMD has no MIG, so report (0, 0) = disabled.
+        # A tuple is required because device.py unpacks ``mig_mode, *_ = <result>``.
+        return (0, 0)
+    if name == 'nvmlDeviceIsMigDeviceHandle':
+        return 0  # c_uint(0); AMD has no MIG devices.
     if name in {
-        'nvmlDeviceGetCudaComputeCapability', 'nvmlDeviceGetComputeMode', 'nvmlDeviceGetMigMode',
-        'nvmlDeviceGetDisplayActive', 'nvmlDeviceGetDisplayMode', 'nvmlDeviceGetDriverModel',
-        'nvmlDeviceGetCurrentDriverModel', 'nvmlDeviceGetPendingDriverModel',
-        'nvmlDeviceGetPersistenceMode', 'nvmlDeviceGetPerformanceState',
-        'nvmlDeviceGetTotalEccErrors', 'nvmlDeviceGetMaxMigDeviceCount',
-        'nvmlDeviceGetMigDeviceHandleByIndex', 'nvmlDeviceGetDeviceHandleFromMigDeviceHandle',
-        'nvmlDeviceGetGpuInstanceId', 'nvmlDeviceGetComputeInstanceId',
+        'nvmlDeviceGetCudaComputeCapability',
+        'nvmlDeviceGetComputeMode',
+        'nvmlDeviceGetDisplayActive',
+        'nvmlDeviceGetDisplayMode',
+        'nvmlDeviceGetDriverModel',
+        'nvmlDeviceGetCurrentDriverModel',
+        'nvmlDeviceGetPendingDriverModel',
+        'nvmlDeviceGetPersistenceMode',
+        'nvmlDeviceGetPerformanceState',
+        'nvmlDeviceGetTotalEccErrors',
+        'nvmlDeviceGetMaxMigDeviceCount',
+        'nvmlDeviceGetMigDeviceHandleByIndex',
+        'nvmlDeviceGetDeviceHandleFromMigDeviceHandle',
+        'nvmlDeviceGetGpuInstanceId',
+        'nvmlDeviceGetComputeInstanceId',
     }:
         return NA
 
@@ -990,7 +1150,7 @@ def nvmlQuery(
     try:
         if not BACKEND._initialized:  # pylint: disable=protected-access
             BACKEND.init()
-    except Exception:  # noqa: BLE001 # pylint: disable=broad-except
+    except Exception:  # pylint: disable=broad-except  # noqa: BLE001
         if not BACKEND._initialized:  # pylint: disable=protected-access
             raise NVMLError_LibraryNotFound('Failed to initialize the AMD backend.') from None
 
@@ -1010,7 +1170,7 @@ def nvmlQuery(
         if ignore_errors:
             return default
         raise
-    except Exception:  # noqa: BLE001 # pylint: disable=broad-except
+    except Exception:  # pylint: disable=broad-except
         if ignore_errors:
             return default
         raise
@@ -1028,6 +1188,7 @@ class _CustomModule(_ModuleType):
         name is routed through :func:`nvmlQuery`, which returns :const:`NA` for unsupported features.
         """
         if name.startswith(('nvmlDeviceGet', 'nvmlSystemGet')):
+
             def _dynamic(*args: _Any, **kwargs: _Any) -> _Any:
                 return nvmlQuery(name, *args, **kwargs)
 
@@ -1051,7 +1212,19 @@ __modself.__class__ = _CustomModule
 
 
 __all__ = [
-    'NA', 'UINT_MAX', 'ULONGLONG_MAX', 'NVMLError', 'nvmlCheckReturn',
-    'nvmlInit', 'nvmlInitWithFlags', 'nvmlShutdown', 'nvmlQuery', 'nvmlQueryFieldValues',
-    'BACKEND', 'c_nvmlDevice_t', 'c_nvmlGpuInstance_t', 'SysfsDriver', 'AmdsmiDriver',
+    'BACKEND',
+    'NA',
+    'UINT_MAX',
+    'ULONGLONG_MAX',
+    'AmdsmiDriver',
+    'NVMLError',
+    'SysfsDriver',
+    'c_nvmlDevice_t',
+    'c_nvmlGpuInstance_t',
+    'nvmlCheckReturn',
+    'nvmlInit',
+    'nvmlInitWithFlags',
+    'nvmlQuery',
+    'nvmlQueryFieldValues',
+    'nvmlShutdown',
 ]

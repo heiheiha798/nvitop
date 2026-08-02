@@ -23,11 +23,10 @@ import sys as _sys
 # implementation rather than the NVIDIA `libnvml.py` (which would pull in `pynvml`).
 from nvitop.api import libamd
 
+
 libnvml = libamd
 _sys.modules['nvitop.api.libnvml'] = libamd
-from nvitop.api.libamd import NVMLError, nvmlCheckReturn
-
-from nvitop.api import (
+from nvitop.api import (  # noqa: E402
     caching,
     collector,
     device,
@@ -38,9 +37,13 @@ from nvitop.api import (
     termcolor,
     utils,
 )
-from nvitop.api.caching import ttl_cache
-from nvitop.api.collector import ResourceMetricCollector, collect_in_background, take_snapshots
-from nvitop.api.device import (
+from nvitop.api.caching import ttl_cache  # noqa: E402
+from nvitop.api.collector import (  # noqa: E402
+    ResourceMetricCollector,
+    collect_in_background,
+    take_snapshots,
+)
+from nvitop.api.device import (  # noqa: E402
     CudaDevice,
     CudaMigDevice,
     Device,
@@ -49,8 +52,9 @@ from nvitop.api.device import (
     normalize_cuda_visible_devices,
     parse_cuda_visible_devices,
 )
-from nvitop.api.process import GpuProcess, HostProcess, command_join
-from nvitop.api.utils import (  # explicitly export these to appease mypy
+from nvitop.api.libamd import NVMLError, nvmlCheckReturn  # noqa: E402
+from nvitop.api.process import GpuProcess, HostProcess, command_join  # noqa: E402
+from nvitop.api.utils import (  # noqa: E402  # explicitly export these to appease mypy
     NA,
     SIZE_UNITS,
     UINT_MAX,
