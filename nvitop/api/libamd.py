@@ -382,6 +382,10 @@ class _BaseDriver:
         _, engine_by_pid = self._scan_fdinfo(handle)
         now = _time.monotonic()
         dev_index = handle.index
+        # ``prev_ts`` is the timestamp of the previous *sampling point* for this device and is shared
+        # by every process in this call. Take it once before the loop — updating it inside the loop
+        # would make later processes see ``elapsed == 0`` (their prev_ts would equal ``now``).
+        prev_ts = self._prev_engine_ts.get(dev_index)
 
         samples: list[UtilSample] = []
         timestamp = (
@@ -390,7 +394,6 @@ class _BaseDriver:
         for pid, engines in engine_by_pid.items():
             key = (dev_index, pid)
             prev = self._prev_engine.get(key)
-            prev_ts = self._prev_engine_ts.get(dev_index)
             sm_util = 0
             if prev is not None and prev_ts is not None:
                 elapsed = now - prev_ts
@@ -399,8 +402,8 @@ class _BaseDriver:
                     prev_ns = sum(v for v in prev.values())
                     sm_util = min(100, round(100.0 * max(0, total_ns - prev_ns) / (elapsed * 1e9)))
             self._prev_engine[key] = dict(engines)
-            self._prev_engine_ts[dev_index] = now
             samples.append(UtilSample(pid, sm_util, 0, 0, 0, timestamp))
+        self._prev_engine_ts[dev_index] = now
         return samples
 
     def _scan_fdinfo(
