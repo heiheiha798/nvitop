@@ -16,21 +16,34 @@
 # ==============================================================================
 """The core APIs of nvitop."""
 
-from nvitop.api import (
+import sys as _sys
+
+# AMD port: import the AMD backend first and alias it as `libnvml` BEFORE the remaining modules are loaded,
+# so that `from nvitop.api import ... libnvml` (in device/process/cli/tui/exporter) resolves to the AMD
+# implementation rather than the NVIDIA `libnvml.py` (which would pull in `pynvml`).
+from nvitop.api import libamd
+
+
+libnvml = libamd
+_sys.modules['nvitop.api.libnvml'] = libamd
+from nvitop.api import (  # noqa: E402
     caching,
     collector,
     device,
     host,
     libcuda,
     libcudart,
-    libnvml,
     process,
     termcolor,
     utils,
 )
-from nvitop.api.caching import ttl_cache
-from nvitop.api.collector import ResourceMetricCollector, collect_in_background, take_snapshots
-from nvitop.api.device import (
+from nvitop.api.caching import ttl_cache  # noqa: E402
+from nvitop.api.collector import (  # noqa: E402
+    ResourceMetricCollector,
+    collect_in_background,
+    take_snapshots,
+)
+from nvitop.api.device import (  # noqa: E402
     CudaDevice,
     CudaMigDevice,
     Device,
@@ -39,9 +52,9 @@ from nvitop.api.device import (
     normalize_cuda_visible_devices,
     parse_cuda_visible_devices,
 )
-from nvitop.api.libnvml import NVMLError, nvmlCheckReturn
-from nvitop.api.process import GpuProcess, HostProcess, command_join
-from nvitop.api.utils import (  # explicitly export these to appease mypy
+from nvitop.api.libamd import NVMLError, nvmlCheckReturn  # noqa: E402
+from nvitop.api.process import GpuProcess, HostProcess, command_join  # noqa: E402
+from nvitop.api.utils import (  # noqa: E402  # explicitly export these to appease mypy
     NA,
     SIZE_UNITS,
     UINT_MAX,
@@ -69,6 +82,7 @@ __all__ = [  # noqa: RUF022
     'NVMLError',
     'nvmlCheckReturn',
     'libnvml',
+    'libamd',
     'libcuda',
     'libcudart',
     # nvitop.api.device

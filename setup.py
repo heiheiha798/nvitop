@@ -83,7 +83,9 @@ if __name__ == '__main__':
             'typing-extensions',
             'pre-commit',
         ],
-        'cuda10': ['nvidia-ml-py == 11.450.51'],
+        # AMD port: optional backend using the official ROCm System Management Interface.
+        'amdsmi': ['amdsmi >= 3.0.0'],
+        'rocm': ['amdsmi >= 3.0.0'],
     }
 
     with vcs_version(name='nvitop.version', path=HERE / 'nvitop' / 'version.py') as version:
