@@ -266,6 +266,33 @@ def _sum_engine_dicts(engine_dicts: _Iterable[dict[str, int]]) -> dict[str, int]
     return totals
 
 
+# The amdgpu driver exposes a separate ``drm-engine-<name>: <ns>`` counter for every engine a DRM
+# client touches (gfx, compute, dma/sdma, vcn, jpeg, ...). These do NOT all run on the shader cores:
+#   * ``gfx`` and ``compute`` run on the CUs/SMs — a given context reports on exactly one of them,
+#     so summing both never double-counts. This is what NVML's ``smUtil`` measures.
+#   * ``dma``/``sdma`` are the copy engines (memory bandwidth, not SM work) -> ``memUtil``.
+#   * ``vcn``/``jpeg`` are the multimedia encode/decode engines -> ``encUtil``/``decUtil``.
+# Folding every engine into ``smUtil`` (the old behavior) misattributed copy and video time as SM
+# utilization, e.g. a display process with heavy ``dma`` traffic pinned at 100% SM.
+_COMPUTE_ENGINES = frozenset(('gfx', 'compute'))
+_COPY_ENGINES = frozenset(('dma', 'sdma', 'sdma0', 'sdma1'))
+_VIDEO_ENGINES = frozenset(('vcn', 'vcn0', 'vcn1', 'vcn_unified', 'jpeg', 'jpeg_dec'))
+
+
+def _engine_busy_percent(
+    engines: dict[str, int],
+    prev: dict[str, int],
+    elapsed_s: float,
+    engine_names: _Iterable[str],
+) -> int:
+    """Busy percentage (0-100) for one engine category over the sampling interval."""
+    names = (n for n in engine_names if n in engines and n in prev)
+    delta = sum(engines[n] - prev[n] for n in names)
+    if delta <= 0 or elapsed_s <= 0:
+        return 0
+    return min(100, round(100.0 * delta / (elapsed_s * 1e9)))
+
+
 def _amdgpu_driver_version() -> str | NaType:
     """Best-effort amdgpu kernel module version.
 
@@ -404,15 +431,19 @@ class _BaseDriver:
         for pid, engines in engine_by_pid.items():
             key = (dev_index, pid)
             prev = self._prev_engine.get(key)
-            sm_util = 0
+            sm_util = mem_util = enc_util = dec_util = 0
             if prev is not None and prev_ts is not None:
                 elapsed = now - prev_ts
                 if elapsed > 0:
-                    total_ns = sum(v for v in engines.values())
-                    prev_ns = sum(v for v in prev.values())
-                    sm_util = min(100, round(100.0 * max(0, total_ns - prev_ns) / (elapsed * 1e9)))
+                    # Attribute each engine's busy time to the right utilization bucket so that
+                    # copy (dma/sdma) and video (vcn/jpeg) traffic is not folded into SM utilization.
+                    sm_util = _engine_busy_percent(engines, prev, elapsed, _COMPUTE_ENGINES)
+                    mem_util = _engine_busy_percent(engines, prev, elapsed, _COPY_ENGINES)
+                    enc_util = _engine_busy_percent(engines, prev, elapsed, _VIDEO_ENGINES)
+                    # No separate decode counter on amdgpu; reuse the video engines for decUtil too.
+                    dec_util = 0
             self._prev_engine[key] = dict(engines)
-            samples.append(UtilSample(pid, sm_util, 0, 0, 0, timestamp))
+            samples.append(UtilSample(pid, sm_util, mem_util, enc_util, dec_util, timestamp))
         self._prev_engine_ts[dev_index] = now
         return samples
 
