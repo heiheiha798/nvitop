@@ -49,6 +49,7 @@ from types import ModuleType as _ModuleType
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any as _Any
 from typing import Callable as _Callable
+from typing import Iterable as _Iterable
 
 from nvitop.api.utils import NA, UINT_MAX, ULONGLONG_MAX, NaType
 
@@ -256,6 +257,15 @@ def _parse_kib(content: str, key: str) -> int | NaType:
     return int(match.group(1)) if match else NA
 
 
+def _sum_engine_dicts(engine_dicts: _Iterable[dict[str, int]]) -> dict[str, int]:
+    """Sum a sequence of ``{engine: ns}`` dicts into one dict (per-engine totals)."""
+    totals: dict[str, int] = {}
+    for engines in engine_dicts:
+        for ekey, nsv in engines.items():
+            totals[ekey] = totals.get(ekey, 0) + nsv
+    return totals
+
+
 def _amdgpu_driver_version() -> str | NaType:
     """Best-effort amdgpu kernel module version.
 
@@ -416,14 +426,23 @@ class _BaseDriver:
         (in bytes) and ``engine_by_pid`` maps each pid to its ``{engine: ns}`` counters. Shared by
         both backends since both expose a PCI BDF via :meth:`bus_id` that matches the ``drm-pdev``
         line written by the amdgpu driver.
+
+        A process commonly holds several DRM file descriptors that share one ``drm-client-id`` (the
+        kernel's notion of a DRM client). The amdgpu driver reports the *same* VRAM and engine
+        counters on every fd belonging to that client, so summing them naively multi-counts the
+        memory of a single client by the number of its fds. To avoid that, counters are deduplicated
+        per ``(pid, client-id)``: VRAM is taken once per client and summed across a process's
+        distinct clients, while engine counters are reduced to the maximum within a client (values
+        differ only by sampling jitter) and likewise summed across distinct clients.
         """
         target_pdev = self.bus_id(handle)
         if target_pdev is NA:
             return {}, {}
         target_pdev = str(target_pdev).lower()
 
-        vram_by_pid: dict[int, int] = {}
-        engine_by_pid: dict[int, dict[str, int]] = {}
+        # Per pid: per-client VRAM (keep one value per client) and engine counters.
+        vram_by_client: dict[int, dict[str, int]] = {}
+        engine_by_client: dict[int, dict[str, dict[str, int]]] = {}
         for fdinfo in _glob.glob('/proc/[0-9]*/fdinfo/*'):
             try:
                 with open(fdinfo, encoding='utf-8') as f:
@@ -439,20 +458,41 @@ class _BaseDriver:
                 continue
 
             pid = int(_re.split(r'[/]', fdinfo)[2])
+            # ``drm-client-id`` identifies a single DRM client; multiple fds of the same process can
+            # share one (duplicating the VRAM/engine counters). Fall back to the fd path when absent
+            # so each fd is treated as its own client.
+            client_match = _re.search(r'^drm-client-id:\s*(\S+)', content, _re.MULTILINE)
+            client_id = client_match.group(1) if client_match is not None else fdinfo
+
             # Prefer the legacy ``drm-memory-vram`` counter when present; otherwise fall back to the
             # ``drm-total-vram`` counter exposed by newer kernels (>= 6.x).
             vram_kib = _parse_kib(content, 'drm-memory-vram')
             if vram_kib is NA:
                 vram_kib = _parse_kib(content, 'drm-total-vram')
             if vram_kib is not NA:
-                vram_by_pid[pid] = vram_by_pid.get(pid, 0) + vram_kib * 1024
+                # Keep the (max) value once per client — duplicate fds of one client repeat it.
+                per_client = vram_by_client.setdefault(pid, {})
+                cur = per_client.get(client_id)
+                if cur is None or vram_kib * 1024 > cur:
+                    per_client[client_id] = vram_kib * 1024
             for engine in _re.findall(
                 r'^drm-engine-([a-z0-9_]+):\s*(\d+)\s*ns',
                 content,
                 _re.MULTILINE,
             ):
                 ekey, nsv = engine
-                engine_by_pid.setdefault(pid, {})[ekey] = int(nsv)
+                per_client_eng = engine_by_client.setdefault(pid, {}).setdefault(client_id, {})
+                cur = per_client_eng.get(ekey)
+                if cur is None or int(nsv) > cur:
+                    per_client_eng[ekey] = int(nsv)
+
+        vram_by_pid: dict[int, int] = {
+            pid: sum(per_client.values()) for pid, per_client in vram_by_client.items()
+        }
+        engine_by_pid: dict[int, dict[str, int]] = {
+            pid: _sum_engine_dicts(per_client.values())
+            for pid, per_client in engine_by_client.items()
+        }
         return vram_by_pid, engine_by_pid
 
     def serial(self, handle: c_nvmlDevice_t) -> str | NaType:
@@ -753,6 +793,22 @@ class AmdsmiDriver(_BaseDriver):
 
         return getattr(_iface, name)
 
+    def _clk_enum(self, clk_type: str) -> _Any:
+        """Map an NVML clock-type name to the corresponding :class:`AmdSmiClkType` member.
+
+        NVML exposes graphics / SM / memory / *video* clocks. AMD's ``amdsmi`` splits clocks more
+        finely; the relevant mappings are: graphics and SM ``SYS`` (the GFX/system clock), memory
+        ``MEM``, and the video engine ``VCLK0`` (multimedia/encode clock). Note that ``VCLK0`` — *not*
+        ``MEM`` — is the counterpart of NVML's video clock; mapping video to ``MEM`` makes the
+        reported video clock silently equal the memory clock.
+        """
+        clk = self._enum_type('AmdSmiClkType')
+        if clk_type in ('graphics', 'sm'):
+            return clk.SYS
+        if clk_type == 'video':
+            return clk.VCLK0
+        return clk.MEM
+
     # -- discovery ---------------------------------------------------------------
     def _discover(self) -> None:
         amdsmi = self._amdsmi
@@ -853,9 +909,7 @@ class AmdsmiDriver(_BaseDriver):
         try:
             cf = self._amdsmi.amdsmi_get_clk_freq(
                 self._device(handle),
-                self._enum_type('AmdSmiClkType').SYS
-                if clk_type in ('graphics', 'sm')
-                else self._enum_type('AmdSmiClkType').MEM,
+                self._clk_enum(clk_type),
             )
             freqs = cf.get('frequency') or []
             if not freqs:
@@ -882,12 +936,7 @@ class AmdsmiDriver(_BaseDriver):
 
         def _max(clk_type: str) -> int | NaType:
             try:
-                ctype = (
-                    self._enum_type('AmdSmiClkType').SYS
-                    if clk_type in ('graphics', 'sm')
-                    else self._enum_type('AmdSmiClkType').MEM
-                )
-                cf = self._amdsmi.amdsmi_get_clk_freq(self._device(handle), ctype)
+                cf = self._amdsmi.amdsmi_get_clk_freq(self._device(handle), self._clk_enum(clk_type))
                 freqs = cf.get('frequency') or []
                 if not freqs:
                     return NA
@@ -1019,6 +1068,10 @@ def _nvml_to_amd_query(func: _Any, handle: c_nvmlDevice_t | None, *args: _Any) -
             raise NVMLError_InvalidArgument(f'Invalid device index {index!r}')
         # by UUID / bus id: resolve by scanning
         target = args[0] if args else handle
+        # nvitop's Device layer encodes the UUID/bus-id argument to ``bytes`` (device.py), while the
+        # AMD backends report them as ``str``; normalize to ``str`` so the comparison matches.
+        if isinstance(target, bytes):
+            target = target.decode()
         for i in range(BACKEND.device_count()):
             h = BACKEND.get_handle_by_index(i)
             if target and target in (BACKEND.uuid(h), BACKEND.bus_id(h)):
