@@ -971,7 +971,10 @@ class AmdsmiDriver(_BaseDriver):
                 freqs = cf.get('frequency') or []
                 if not freqs:
                     return NA
-                return NA if not freqs[-1] else int(freqs[-1]) // 1_000_000
+                # amdsmi does not document the frequency list as sorted; take the true max so the
+                # reported "max clock" is correct regardless of ordering.
+                peak = max(freqs)
+                return NA if not peak else int(peak) // 1_000_000
             except Exception:  # noqa: BLE001
                 return NA
 
